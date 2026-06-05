@@ -1,0 +1,403 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>温室环境告警值班 ACK 轮值看板</title>
+<script defer src="https://cdn.jsdelivr.net/npm/alpinejs@3.x.x/dist/cdn.min.js"></script>
+<link rel="stylesheet" href="style.css">
+</head>
+<body x-data="app()" x-init="init()">
+
+<div class="app-container">
+
+  <header class="app-header" x-show="token">
+    <h1>🌡️ 温室环境告警值班 ACK 轮值看板</h1>
+    <div class="user-info">
+      <span class="badge" :class="role">{{ username }} ({{ role }})</span>
+      <button @click="logout" class="btn btn-sm btn-outline">退出</button>
+    </div>
+  </header>
+
+  <nav class="tabs" x-show="token">
+    <button :class="{'active': tab==='alerts'}" @click="tab='alerts'">告警看板</button>
+    <button :class="{'active': tab==='shifts'}" @click="tab='shifts';fetchShifts()">轮值表</button>
+    <template x-if="role==='admin'">
+      <button :class="{'active': tab==='admin'}" @click="tab='admin';fetchAdminData()">系统管理</button>
+    </template>
+  </nav>
+
+  <section x-show="!token" class="login-card">
+    <h2>登录</h2>
+    <form @submit.prevent="login">
+      <input x-model="loginForm.username" placeholder="用户名" required>
+      <input x-model="loginForm.password" type="password" placeholder="密码" required>
+      <button type="submit" class="btn btn-primary">登录</button>
+    </form>
+    <p class="hint">预设账号：admin1 / super1 / op1 / op2 / op3，密码：password123</p>
+  </section>
+
+  <section x-show="token && tab==='alerts'">
+    <div class="toolbar">
+      <select x-model="filterStatus" @change="fetchAlerts()">
+        <option value="">全部状态</option>
+        <option value="open">Open</option>
+        <option value="acked">Acked</option>
+        <option value="closed" x-show="role!=='operator'">Closed</option>
+      </select>
+      <select x-model="filterZone" @change="fetchAlerts()">
+        <option value="">全部区域</option>
+        <template x-for="z in zones" :key="z.id">
+          <option :value="z.id" x-text="z.name"></option>
+        </template>
+      </select>
+      <select x-model="filterMetric" @change="fetchAlerts()">
+        <option value="">全部指标</option>
+        <option value="temp">温度</option>
+        <option value="rh">湿度</option>
+        <option value="co2">CO₂</option>
+      </select>
+    </div>
+
+    <div class="alert-list">
+      <template x-for="a in alerts" :key="a.id">
+        <div class="alert-card" :class="a.status">
+          <div class="alert-header">
+            <span class="status-badge" :class="a.status" x-text="a.status.toUpperCase()"></span>
+            <span class="zone-tag" x-text="a.zone_name"></span>
+            <span class="metric-tag" x-text="metricLabel(a.metric)"></span>
+          </div>
+          <div class="alert-body">
+            <p><strong>当前值：</strong><span x-text="a.value"></span> <span x-text="metricUnit(a.metric)"></span></p>
+            <p><strong>阈值：</strong><span x-text="a.threshold"></span> <span x-text="metricUnit(a.metric)"></span></p>
+            <p><strong>时间：</strong><span x-text="fmtTime(a.created_at)"></span></p>
+            <template x-if="a.acked_by_name">
+              <p><strong>ACK：</strong><span x-text="a.acked_by_name"></span> @ <span x-text="fmtTime(a.acked_at)"></span></p>
+            </template>
+            <template x-if="a.closed_by_name">
+              <p><strong>关闭：</strong><span x-text="a.closed_by_name"></span> @ <span x-text="fmtTime(a.closed_at)"></span></p>
+            </template>
+            <template x-if="a.resolution">
+              <p><strong>处理说明：</strong><span x-text="a.resolution"></span></p>
+            </template>
+          </div>
+          <div class="alert-actions">
+            <button x-show="a.status==='open' && canAck()" @click="ackAlert(a.id)" class="btn btn-ack">ACK</button>
+            <button x-show="a.status!=='closed' && canEscalate()" @click="escalateAlert(a.id)" class="btn btn-esc">Escalate</button>
+            <button x-show="a.status!=='closed' && canClose()" @click="openCloseModal(a.id)" class="btn btn-close-action">关闭</button>
+          </div>
+        </div>
+      </template>
+      <p x-show="alerts.length===0" class="empty">暂无告警</p>
+    </div>
+  </section>
+
+  <section x-show="token && tab==='shifts'">
+    <h2>轮值排班表</h2>
+    <table class="data-table">
+      <thead>
+        <tr><th>ID</th><th>值班员</th><th>开始时间</th><th>结束时间</th><th>状态</th></tr>
+      </thead>
+      <tbody>
+        <template x-for="s in shifts" :key="s.id">
+          <tr>
+            <td x-text="s.id"></td>
+            <td x-text="s.operator_name"></td>
+            <td x-text="fmtTime(s.start_iso)"></td>
+            <td x-text="fmtTime(s.end_iso)"></td>
+            <td>
+              <span class="shift-status" :class="shiftActive(s) ? 'active' : ''" x-text="shiftActive(s) ? '值班中' : '未开始/已结束'"></span>
+            </td>
+          </tr>
+        </template>
+      </tbody>
+    </table>
+  </section>
+
+  <section x-show="token && tab==='admin' && role==='admin'">
+    <div class="admin-grid">
+      <div class="admin-panel">
+        <h3>用户管理</h3>
+        <form @submit.prevent="createUser" class="inline-form">
+          <input x-model="newUser.username" placeholder="用户名" required>
+          <input x-model="newUser.password" type="password" placeholder="密码" required>
+          <select x-model="newUser.role">
+            <option value="operator">Operator</option>
+            <option value="supervisor">Supervisor</option>
+            <option value="admin">Admin</option>
+          </select>
+          <button type="submit" class="btn btn-primary">添加</button>
+        </form>
+        <table class="data-table">
+          <thead><tr><th>ID</th><th>用户名</th><th>角色</th><th>操作</th></tr></thead>
+          <tbody>
+            <template x-for="u in users" :key="u.id">
+              <tr>
+                <td x-text="u.id"></td>
+                <td x-text="u.username"></td>
+                <td><span class="badge" :class="u.role" x-text="u.role"></span></td>
+                <td><button @click="deleteUser(u.id)" class="btn btn-sm btn-danger">删除</button></td>
+              </tr>
+            </template>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="admin-panel">
+        <h3>区域管理</h3>
+        <form @submit.prevent="createZone" class="inline-form">
+          <input x-model="newZone.name" placeholder="区域名称" required>
+          <button type="submit" class="btn btn-primary">添加</button>
+        </form>
+        <table class="data-table">
+          <thead><tr><th>ID</th><th>名称</th><th>操作</th></tr></thead>
+          <tbody>
+            <template x-for="z in zones" :key="z.id">
+              <tr>
+                <td x-text="z.id"></td>
+                <td x-text="z.name"></td>
+                <td><button @click="deleteZone(z.id)" class="btn btn-sm btn-danger">删除</button></td>
+              </tr>
+            </template>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="admin-panel">
+        <h3>轮值管理</h3>
+        <form @submit.prevent="createShift" class="inline-form">
+          <select x-model="newShift.operator_id">
+            <template x-for="u in users.filter(u=>u.role==='operator')" :key="u.id">
+              <option :value="u.id" x-text="u.username"></option>
+            </template>
+          </select>
+          <input x-model="newShift.start_iso" type="datetime-local" required>
+          <input x-model="newShift.end_iso" type="datetime-local" required>
+          <button type="submit" class="btn btn-primary">添加</button>
+        </form>
+        <table class="data-table">
+          <thead><tr><th>ID</th><th>值班员</th><th>开始</th><th>结束</th><th>操作</th></tr></thead>
+          <tbody>
+            <template x-for="s in shifts" :key="s.id">
+              <tr>
+                <td x-text="s.id"></td>
+                <td x-text="s.operator_name"></td>
+                <td x-text="fmtTime(s.start_iso)"></td>
+                <td x-text="fmtTime(s.end_iso)"></td>
+                <td><button @click="deleteShift(s.id)" class="btn btn-sm btn-danger">删除</button></td>
+              </tr>
+            </template>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <div class="modal-overlay" x-show="closeModal.visible" @click.self="closeModal.visible=false">
+    <div class="modal">
+      <h3>关闭告警 #<span x-text="closeModal.alertId"></span></h3>
+      <textarea x-model="closeModal.resolution" maxlength="300" placeholder="处理说明（必填，≤300字）" rows="3"></textarea>
+      <p class="char-count"><span x-text="closeModal.resolution.length"></span>/300</p>
+      <div class="modal-actions">
+        <button @click="closeModal.visible=false" class="btn btn-outline">取消</button>
+        <button @click="closeAlert(closeModal.alertId)" class="btn btn-primary" :disabled="!closeModal.resolution.trim()">确认关闭</button>
+      </div>
+    </div>
+  </div>
+
+</div>
+
+<script>
+function app() {
+  return {
+    token: localStorage.getItem('gh_token') || '',
+    username: localStorage.getItem('gh_username') || '',
+    role: localStorage.getItem('gh_role') || '',
+    tab: 'alerts',
+    loginForm: { username: '', password: '' },
+    alerts: [],
+    shifts: [],
+    zones: [],
+    users: [],
+    filterStatus: '',
+    filterZone: '',
+    filterMetric: '',
+    newUser: { username: '', password: '', role: 'operator' },
+    newZone: { name: '' },
+    newShift: { operator_id: '', start_iso: '', end_iso: '' },
+    closeModal: { visible: false, alertId: null, resolution: '' },
+
+    apiBase: '/api',
+
+    init() {
+      if (this.token) {
+        this.fetchZones();
+        this.fetchAlerts();
+      }
+    },
+
+    headers() {
+      return { 'Authorization': 'Bearer ' + this.token, 'Content-Type': 'application/json' };
+    },
+
+    async login() {
+      const r = await fetch(this.apiBase + '/users/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(this.loginForm)
+      });
+      if (!r.ok) { alert('登录失败'); return; }
+      const d = await r.json();
+      this.token = d.access_token;
+      this.username = d.username;
+      this.role = d.role;
+      localStorage.setItem('gh_token', d.access_token);
+      localStorage.setItem('gh_username', d.username);
+      localStorage.setItem('gh_role', d.role);
+      this.loginForm = { username: '', password: '' };
+      this.fetchZones();
+      this.fetchAlerts();
+    },
+
+    logout() {
+      this.token = '';
+      this.username = '';
+      this.role = '';
+      localStorage.removeItem('gh_token');
+      localStorage.removeItem('gh_username');
+      localStorage.removeItem('gh_role');
+      this.tab = 'alerts';
+    },
+
+    async fetchAlerts() {
+      if (!this.token) return;
+      const params = new URLSearchParams();
+      if (this.filterStatus) params.set('status', this.filterStatus);
+      if (this.filterZone) params.set('zone_id', this.filterZone);
+      if (this.filterMetric) params.set('metric', this.filterMetric);
+      const qs = params.toString() ? '?' + params.toString() : '';
+      const r = await fetch(this.apiBase + '/alerts/' + qs, { headers: this.headers() });
+      if (r.ok) this.alerts = await r.json();
+    },
+
+    async fetchZones() {
+      const r = await fetch(this.apiBase + '/zones/', { headers: this.headers() });
+      if (r.ok) this.zones = await r.json();
+    },
+
+    async fetchShifts() {
+      const r = await fetch(this.apiBase + '/shifts/', { headers: this.headers() });
+      if (r.ok) this.shifts = await r.json();
+    },
+
+    async fetchAdminData() {
+      this.fetchZones();
+      this.fetchShifts();
+      const r = await fetch(this.apiBase + '/users/', { headers: this.headers() });
+      if (r.ok) this.users = await r.json();
+    },
+
+    canAck() {
+      return this.role === 'operator' || this.role === 'supervisor' || this.role === 'admin';
+    },
+    canEscalate() {
+      return this.role === 'supervisor' || this.role === 'admin';
+    },
+    canClose() {
+      return this.role === 'supervisor' || this.role === 'admin';
+    },
+
+    async ackAlert(id) {
+      const r = await fetch(this.apiBase + '/alerts/' + id + '/ack', { method: 'POST', headers: this.headers() });
+      if (r.ok) this.fetchAlerts();
+      else { const e = await r.json(); alert(e.detail || 'ACK 失败'); }
+    },
+
+    async escalateAlert(id) {
+      const r = await fetch(this.apiBase + '/alerts/' + id + '/escalate', { method: 'POST', headers: this.headers() });
+      if (r.ok) this.fetchAlerts();
+      else { const e = await r.json(); alert(e.detail || 'Escalate 失败'); }
+    },
+
+    openCloseModal(id) {
+      this.closeModal = { visible: true, alertId: id, resolution: '' };
+    },
+
+    async closeAlert(id) {
+      const r = await fetch(this.apiBase + '/alerts/' + id + '/close', {
+        method: 'POST',
+        headers: this.headers(),
+        body: JSON.stringify({ resolution: this.closeModal.resolution })
+      });
+      if (r.ok) {
+        this.closeModal.visible = false;
+        this.fetchAlerts();
+      } else {
+        const e = await r.json(); alert(e.detail || '关闭失败');
+      }
+    },
+
+    async createUser() {
+      const r = await fetch(this.apiBase + '/users/register', {
+        method: 'POST', headers: this.headers(), body: JSON.stringify(this.newUser)
+      });
+      if (r.ok) { this.newUser = { username: '', password: '', role: 'operator' }; this.fetchAdminData(); }
+      else { const e = await r.json(); alert(e.detail || '创建失败'); }
+    },
+
+    async deleteUser(id) {
+      if (!confirm('确认删除？')) return;
+      await fetch(this.apiBase + '/users/' + id, { method: 'DELETE', headers: this.headers() });
+      this.fetchAdminData();
+    },
+
+    async createZone() {
+      const r = await fetch(this.apiBase + '/zones/', {
+        method: 'POST', headers: this.headers(), body: JSON.stringify(this.newZone)
+      });
+      if (r.ok) { this.newZone = { name: '' }; this.fetchAdminData(); }
+    },
+
+    async deleteZone(id) {
+      if (!confirm('确认删除？')) return;
+      await fetch(this.apiBase + '/zones/' + id, { method: 'DELETE', headers: this.headers() });
+      this.fetchAdminData();
+    },
+
+    async createShift() {
+      const body = {
+        operator_id: parseInt(this.newShift.operator_id),
+        start_iso: this.newShift.start_iso,
+        end_iso: this.newShift.end_iso
+      };
+      const r = await fetch(this.apiBase + '/shifts/', {
+        method: 'POST', headers: this.headers(), body: JSON.stringify(body)
+      });
+      if (r.ok) { this.newShift = { operator_id: '', start_iso: '', end_iso: '' }; this.fetchAdminData(); }
+      else { const e = await r.json(); alert(e.detail || '创建失败'); }
+    },
+
+    async deleteShift(id) {
+      if (!confirm('确认删除？')) return;
+      await fetch(this.apiBase + '/shifts/' + id, { method: 'DELETE', headers: this.headers() });
+      this.fetchAdminData();
+    },
+
+    shiftActive(s) {
+      const now = new Date();
+      return new Date(s.start_iso) <= now && new Date(s.end_iso) >= now;
+    },
+
+    metricLabel(m) { return { temp: '温度', rh: '湿度', co2: 'CO₂' }[m] || m; },
+    metricUnit(m) { return { temp: '°C', rh: '%', co2: 'ppm' }[m] || ''; },
+    fmtTime(iso) {
+      if (!iso) return '-';
+      const d = new Date(iso);
+      return d.toLocaleString('zh-CN', { hour12: false });
+    }
+  };
+}
+</script>
+
+</body>
+</html>
